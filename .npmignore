@@ -1,0 +1,30 @@
+# This repository is not an npm package; exclude local/build artifacts if packed.
+.git/
+.githooks/
+.github/
+.vs/
+.idea/
+.vscode/
+
+# Build and test outputs
+**/bin/
+**/obj/
+/target/
+/TestResults/
+/coverage/
+*.coverage
+*.coveragexml
+node_modules/
+dist/
+publish/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+.secrets/
+secrets/
+*.pem
+*.key
+*.user
+*.suo

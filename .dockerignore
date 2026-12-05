@@ -1,10 +1,26 @@
+# VCS, editor, and CI metadata
 .git
+.githooks
 .github
 .vs
+.idea
+.vscode
+
+# Build and test outputs
+publish
+coverage
+TestResults
+target
 **/bin
 **/obj
-**/TestResults
-**/*.user
-**/*.suo
+node_modules
+dist
+
+# Local configuration and secrets
 .env
 .env.*
+!.env.example
+.secrets
+secrets
+*.pem
+*.key
