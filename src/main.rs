@@ -1,9 +1,10 @@
 use axum::{Json, Router, extract::State, routing::get};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -14,48 +15,30 @@ use tokio::sync::Mutex;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ActivityRecord {
     index: u64,
-    timestamp_utc: DateTime<Utc>,
+    timestamp_utc: Timestamp,
     activity: String,
     details: String,
 }
 
+const MAX_ACTIVITY_RECORDS: usize = 2_000;
+const MAX_ACTIVITY_LOG_BYTES: u64 = 1_048_576;
+
 struct ActivityLog {
     path: PathBuf,
-    records: Mutex<Vec<ActivityRecord>>,
+    records: Mutex<VecDeque<ActivityRecord>>,
 }
 impl ActivityLog {
     fn open(path: PathBuf) -> Self {
-        let records = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<ActivityRecord>(line).ok())
-            .collect();
         Self {
+            records: Mutex::new(read_recent_records(&path)),
             path,
-            records: Mutex::new(records),
         }
     }
     async fn record(&self, activity: &str, details: String) -> Result<ActivityRecord, String> {
         let mut records = self.records.lock().await;
-        let persisted_last = tokio::fs::read_to_string(&self.path)
-            .await
-            .ok()
-            .map(|contents| {
-                contents
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<ActivityRecord>(line).ok())
-                    .map(|record| record.index)
-                    .max()
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
         let row = ActivityRecord {
-            index: records
-                .last()
-                .map_or(0, |record| record.index)
-                .max(persisted_last)
-                + 1,
-            timestamp_utc: Utc::now(),
+            index: records.back().map_or(0, |record| record.index) + 1,
+            timestamp_utc: Timestamp::now(),
             activity: activity.into(),
             details,
         };
@@ -74,12 +57,87 @@ impl ActivityLog {
             .await
             .map_err(|e| e.to_string())?;
         file.write_all(&line).await.map_err(|e| e.to_string())?;
-        records.push(row.clone());
+        drop(file);
+        records.push_back(row.clone());
+        while records.len() > MAX_ACTIVITY_RECORDS {
+            records.pop_front();
+        }
+        if tokio::fs::metadata(&self.path)
+            .await
+            .map_err(|e| e.to_string())?
+            .len()
+            > MAX_ACTIVITY_LOG_BYTES
+        {
+            let temporary_path = self.path.with_extension("jsonl.tmp");
+            let mut retained = Vec::new();
+            let mut retained_bytes = 0;
+            let mut first_retained_index = None;
+            for record in records.iter().rev() {
+                let mut encoded = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+                encoded.push(b'\n');
+                if retained_bytes + encoded.len() > MAX_ACTIVITY_LOG_BYTES as usize {
+                    break;
+                }
+                retained_bytes += encoded.len();
+                first_retained_index = Some(record.index);
+                retained.push(encoded);
+            }
+            let mut output = Vec::with_capacity(retained_bytes);
+            for mut encoded in retained.into_iter().rev() {
+                output.append(&mut encoded);
+            }
+            tokio::fs::write(&temporary_path, output)
+                .await
+                .map_err(|e| e.to_string())?;
+            tokio::fs::rename(&temporary_path, &self.path)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(first_index) = first_retained_index {
+                while records
+                    .front()
+                    .is_some_and(|record| record.index < first_index)
+                {
+                    records.pop_front();
+                }
+            }
+        }
         Ok(row)
     }
     async fn all(&self) -> Vec<ActivityRecord> {
-        self.records.lock().await.clone()
+        self.records.lock().await.iter().cloned().collect()
     }
+}
+
+fn read_recent_records(path: &Path) -> VecDeque<ActivityRecord> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return VecDeque::new();
+    };
+    let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+        return VecDeque::new();
+    };
+    let offset = length.saturating_sub(MAX_ACTIVITY_LOG_BYTES);
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return VecDeque::new();
+    }
+    let mut bytes = Vec::with_capacity((length - offset) as usize);
+    if file.read_to_end(&mut bytes).is_err() {
+        return VecDeque::new();
+    }
+    if offset > 0 {
+        if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
+            bytes.drain(..=newline);
+        } else {
+            return VecDeque::new();
+        }
+    }
+    let mut records: VecDeque<_> = bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<ActivityRecord>(line).ok())
+        .collect();
+    while records.len() > MAX_ACTIVITY_RECORDS {
+        records.pop_front();
+    }
+    records
 }
 #[derive(Clone)]
 struct ViewerState {
@@ -318,7 +376,10 @@ mod tests {
     async fn activity_indices_continue_after_reload() {
         let path = env::temp_dir().join(format!(
             "gameopt-{}.jsonl",
-            Utc::now().timestamp_nanos_opt().unwrap()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let log = ActivityLog::open(path.clone());
         assert_eq!(log.record("started", "test".into()).await.unwrap().index, 1);
@@ -332,6 +393,60 @@ mod tests {
         );
         let _ = std::fs::remove_file(path);
     }
+    #[tokio::test]
+    async fn activity_history_is_capped_at_maximum_records() {
+        let path = env::temp_dir().join(format!(
+            "gameopt-cap-{}.jsonl",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log = ActivityLog::open(path.clone());
+        for index in 0..=MAX_ACTIVITY_RECORDS {
+            log.record("test.record", index.to_string()).await.unwrap();
+        }
+
+        let records = log.all().await;
+        assert_eq!(records.len(), MAX_ACTIVITY_RECORDS);
+        assert_eq!(records.first().unwrap().index, 2);
+        assert_eq!(
+            records.last().unwrap().index,
+            (MAX_ACTIVITY_RECORDS + 1) as u64
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn activity_log_is_compacted_to_byte_limit_and_keeps_indices_increasing() {
+        let path = env::temp_dir().join(format!(
+            "gameopt-compact-{}.jsonl",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log = ActivityLog::open(path.clone());
+        let details = "x".repeat(1_024);
+        for _ in 0..1_100 {
+            log.record("test.record", details.clone()).await.unwrap();
+        }
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        let records = log.all().await;
+        assert!(metadata.len() <= MAX_ACTIVITY_LOG_BYTES);
+        assert!(!records.is_empty());
+        assert!(records.len() < 1_100);
+        assert!(records.windows(2).all(|pair| pair[0].index < pair[1].index));
+        let reloaded = ActivityLog::open(path.clone()).all().await;
+        assert_eq!(
+            reloaded.last().unwrap().index,
+            records.last().unwrap().index
+        );
+        assert!(reloaded.first().unwrap().index > 1);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn html_escapes_untrusted_activity() {
         assert_eq!(escape("<script>&\""), "&lt;script&gt;&amp;&quot;");

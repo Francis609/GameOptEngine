@@ -25,7 +25,7 @@ if (-not (Get-Command trivy -ErrorAction SilentlyContinue)) {
     }
 }
 
-trivy image --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $Image
+trivy image --scanners vuln,misconfig,secret --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 $Image
 if ($LASTEXITCODE -ne 0) {
     throw "Trivy reported findings or failed to scan image '$Image' (exit code $LASTEXITCODE). Review the findings before release."
 }

@@ -1,1 +1,2 @@
-# Add vulnerability IDs here only after documented review and approval.
+# Intentionally no vulnerability suppressions.
+# Keep this file empty of IDs so every detected finding remains a CI failure.

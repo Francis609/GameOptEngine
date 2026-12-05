@@ -1,9 +1,30 @@
+# Build outputs and test results
 /target/
+**/bin/
+**/obj/
+**/TestResults/
+/coverage/
+*.coverage
+*.coveragexml
+publish/
+dist/
+node_modules/
+
+# IDE and OS files
+.vs/
+.idea/
+.vscode/*.log
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.DS_Store
+Thumbs.db
+
+# Local logs and secrets
 *.log
 .env
 .env.*
-publish/
-.vs/
-.idea/
-*.user
-*.suo
+!.env.example
+.secrets/
+secrets/

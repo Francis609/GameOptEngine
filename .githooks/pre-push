@@ -2,4 +2,11 @@
 set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
-exec cargo test --locked
+
+# Clean and serialize .NET build/test to avoid stale or concurrently-written test artifacts.
+dotnet clean GameOptEngine.sln --verbosity quiet
+dotnet restore GameOptEngine.sln
+dotnet build GameOptEngine.sln --no-restore --no-incremental -m:1
+dotnet test GameOptEngine.sln --no-build --no-restore -m:1
+
+cargo test --workspace --locked
